@@ -248,7 +248,24 @@ Never both: the SDK throws `invalid_request` before sending.
 | `getTerminalPayment(string $id): array` | `GET /terminal-payments/{id}` |
 | `waitForTerminalPayment(string $id, float $timeoutSeconds = 180.0, float $intervalSeconds = 1.5): array` | Polls until `succeeded`, `declined`, `cancelled` or `expired`; throws `wait_timeout` and leaves the charge alone |
 | `cancelTerminalPayment(string $id): array` | `POST /terminal-payments/{id}/cancel`; 409 `not_cancellable` once the card is being read |
-| `refundTerminalPayment(string $id, array $options): array` | `POST /terminal-payments/{id}/refund`; leave `amount` out for all that is left |
+| `refundTerminalPayment(string $id, array $options): array` | `POST /terminal-payments/{id}/refund`; leave `amount` out for all that is left; `refund_type` for the order only or the tip only |
+
+**Refund the order only, or the tip only.** `refund_type` chooses the part:
+
+```php
+$divpay->refundTerminalPayment($id, ['refund_type' => 'tip_only', 'amount' => 100, 'idempotency_key' => 'r-1']);
+$divpay->refundTerminalPayment($id, ['refund_type' => 'order_only', 'idempotency_key' => 'r-2']); // all of the order
+$divpay->refundTerminalPayment($id, ['refund_type' => 'custom', 'amount' => 700, 'tip_amount' => 200, 'idempotency_key' => 'r-3']);
+```
+
+`full` returns everything left; `custom` takes `amount` in all, `tip_amount` of
+it from the tip. With no `refund_type` the amount is split between order and tip
+in proportion. The charge that comes back says where it stands:
+`amount_refunded`, `amount_tip_refunded` and `remaining` (`order`, `tip`). A part
+the charge cannot give is a `DivPayError` with status 422 and `apiCode`
+`tip_over_refund`, `order_over_refund`, `invalid_tip_split`, `nothing_to_refund`
+or `refund_amount_mismatch`; its `body` carries `remaining_order` and
+`remaining_tip`.
 
 Refusals from DivPay keep their code in `$error->apiCode`: `terminal_offline`,
 `terminal_busy`, `idempotency_conflict`, `currency_mismatch` and the rest. A

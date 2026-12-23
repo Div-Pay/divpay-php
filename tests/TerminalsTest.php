@@ -272,6 +272,60 @@ final class TerminalsTest extends TestCase
         self::assertSame('{}', $transport->call(2)->body);
     }
 
+    public function testRefundTerminalPaymentNamesThePartToReturn(): void
+    {
+        $transport = new FakeTransport([
+            FakeTransport::tokenReply(),
+            self::chargeReply(['status' => 'succeeded'], 200),
+            self::chargeReply(['status' => 'succeeded'], 200),
+            self::chargeReply(['status' => 'succeeded'], 200),
+        ]);
+        $client = $this->client($transport);
+
+        $client->refundTerminalPayment('tp-0001', ['refund_type' => 'tip_only', 'amount' => 100, 'idempotency_key' => 'r-1']);
+        $client->refundTerminalPayment('tp-0001', ['refund_type' => 'order_only', 'idempotency_key' => 'r-2']);
+        $client->refundTerminalPayment('tp-0001', [
+            'refund_type' => 'custom', 'amount' => 700, 'tip_amount' => 0, 'idempotency_key' => 'r-3',
+        ]);
+
+        self::assertSame('{"amount":100,"refund_type":"tip_only"}', $transport->call(1)->body);
+        self::assertSame('{"refund_type":"order_only"}', $transport->call(2)->body);
+        self::assertSame('{"amount":700,"refund_type":"custom","tip_amount":0}', $transport->call(3)->body);
+    }
+
+    public function testRefundTerminalPaymentRefusesAPartThatCouldNotBeRight(): void
+    {
+        $none = new FakeTransport([]);
+        $offline = $this->client($none);
+        $this->refused(
+            fn () => $offline->refundTerminalPayment('tp-0001', ['refund_type' => 'half', 'idempotency_key' => 'k']),
+            'invalid_request',
+        );
+        $this->refused(
+            fn () => $offline->refundTerminalPayment('tp-0001', ['refund_type' => 'custom', 'tip_amount' => 100, 'idempotency_key' => 'k']),
+            'invalid_request',
+        );
+        $this->refused(
+            fn () => $offline->refundTerminalPayment('tp-0001', ['amount' => 500, 'tip_amount' => 1.5, 'idempotency_key' => 'k']),
+            'invalid_amount',
+        );
+        self::assertSame(0, $none->callCount());
+
+        $transport = new FakeTransport([
+            FakeTransport::tokenReply(),
+            [422, ['code' => 'tip_over_refund', 'message' => 'Only 200 of tip is left.', 'remaining_order' => 2000, 'remaining_tip' => 200]],
+        ]);
+        $client = $this->client($transport);
+        try {
+            $client->refundTerminalPayment('tp-0001', ['refund_type' => 'tip_only', 'amount' => 300, 'idempotency_key' => 'k']);
+            self::fail('Expected a DivPayError');
+        } catch (DivPayError $error) {
+            self::assertSame(422, $error->status);
+            self::assertSame('tip_over_refund', $error->apiCode);
+            self::assertSame(200, $error->body['remaining_tip']);
+        }
+    }
+
     public function testRefundTerminalPaymentRefusesAMissingKeyAndAnAmountThatIsNotCents(): void
     {
         $transport = new FakeTransport([]);

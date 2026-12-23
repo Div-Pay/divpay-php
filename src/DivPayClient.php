@@ -29,6 +29,8 @@ final class DivPayClient
     /** The statuses a terminal charge ends in. */
     private const TERMINAL_PAYMENT_ENDED = ['succeeded', 'declined', 'cancelled', 'expired'];
 
+    private const TERMINAL_REFUND_TYPES = ['full', 'order_only', 'tip_only', 'custom'];
+
     /** The largest terminal charge, in cents. */
     private const CENTS_MAX = 99_999_999;
 
@@ -479,7 +481,14 @@ final class DivPayClient
      * is left; send cents (an int) for a part. idempotency_key is required, so
      * a retry cannot refund twice.
      *
-     * @param array{amount?: int, idempotency_key: string} $options
+     * `refund_type` chooses the part: 'full' (everything left), 'order_only'
+     * (the tip stays with the staff), 'tip_only' (the order stays paid) or
+     * 'custom' (`amount` in all, of which `tip_amount` cents is tip). A part
+     * the charge cannot give is refused by DivPay with 422 (tip_over_refund,
+     * order_over_refund, ...), and $error->body says what is left:
+     * remaining_order and remaining_tip.
+     *
+     * @param array{amount?: int, refund_type?: string, tip_amount?: int, idempotency_key: string} $options
      *
      * @return array<string, mixed> The charge, with amount_refunded and refunds
      *
@@ -494,6 +503,22 @@ final class DivPayClient
         // As with refund(): the key being there means "this much", so it must be real.
         if (\array_key_exists('amount', $options)) {
             $body['amount'] = self::requireCents($options['amount'], 'amount');
+        }
+        if (isset($options['refund_type'])) {
+            if (!\in_array($options['refund_type'], self::TERMINAL_REFUND_TYPES, true)) {
+                throw new DivPayError(0, 'refund_type must be full, order_only, tip_only or custom.', 'invalid_request');
+            }
+            $body['refund_type'] = $options['refund_type'];
+        }
+        if (\array_key_exists('tip_amount', $options)) {
+            $body['tip_amount'] = self::requireCents($options['tip_amount'], 'tip_amount', true);
+        }
+        if (($body['refund_type'] ?? null) === 'custom' && !isset($body['amount'])) {
+            throw new DivPayError(
+                0,
+                'A custom refund needs an amount; tip_amount says how much of it is tip.',
+                'invalid_request',
+            );
         }
 
         return $this->call(

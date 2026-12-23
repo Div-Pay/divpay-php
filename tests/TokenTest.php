@@ -21,7 +21,7 @@ final class TokenTest extends TestCase
         self::assertSame(self::BASE_URL . '/auth/token', $token->url);
         self::assertSame(self::MERCHANT_ID, $token->headers['merchant-id']);
         self::assertSame('application/json', $token->headers['Content-Type']);
-        self::assertSame('divpay-php/0.2.0', $token->headers['User-Agent']);
+        self::assertSame('divpay-php/0.3.0', $token->headers['User-Agent']);
         self::assertArrayNotHasKey('Authorization', $token->headers);
         self::assertSame(
             ['grant_type' => 'api_key', 'api_key' => self::API_KEY],

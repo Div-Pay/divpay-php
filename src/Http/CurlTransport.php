@@ -43,6 +43,10 @@ final class CurlTransport implements HttpTransport
             $options[CURLOPT_POSTFIELDS] = $request->body ?? '';
         } else {
             $options[CURLOPT_CUSTOMREQUEST] = $request->method;
+            // PATCH carries a body; GET and DELETE have none.
+            if ($request->body !== null) {
+                $options[CURLOPT_POSTFIELDS] = $request->body;
+            }
         }
 
         curl_setopt_array($handle, $options);

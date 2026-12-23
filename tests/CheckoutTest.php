@@ -38,7 +38,7 @@ final class CheckoutTest extends TestCase
         self::assertSame('Bearer token-one', $call->headers['Authorization']);
         self::assertSame(self::MERCHANT_ID, $call->headers['merchant-id']);
         self::assertSame('application/json', $call->headers['Content-Type']);
-        self::assertSame('divpay-php/0.2.0', $call->headers['User-Agent']);
+        self::assertSame('divpay-php/0.3.0', $call->headers['User-Agent']);
         self::assertSame($this->fullParams(), $transport->bodyOf(1));
 
         self::assertSame('link-0001', $link['id']);

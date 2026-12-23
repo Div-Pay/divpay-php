@@ -10,14 +10,14 @@ use DivPay\Http\HttpResponse;
 use DivPay\Http\HttpTransport;
 
 /**
- * A thin client for the DivPay hosted checkout API.
+ * A thin client for the DivPay API: hosted checkout and card terminals.
  *
  * It holds the access token in memory, fetches a new one shortly before the old
  * one runs out, and on a 401 fetches one more and retries the call once.
  */
 final class DivPayClient
 {
-    public const VERSION = '0.2.0';
+    public const VERSION = '0.3.0';
     public const USER_AGENT = 'divpay-php/' . self::VERSION;
 
     /** A token is fetched again this many seconds before DivPay says it runs out. */
@@ -25,6 +25,14 @@ final class DivPayClient
 
     /** Used only if DivPay ever answers without expires_in; a token lasts an hour. */
     private const FALLBACK_EXPIRES_IN = 3600;
+
+    /** The statuses a terminal charge ends in. */
+    private const TERMINAL_PAYMENT_ENDED = ['succeeded', 'declined', 'cancelled', 'expired'];
+
+    private const TERMINAL_REFUND_TYPES = ['full', 'order_only', 'tip_only', 'custom'];
+
+    /** The largest terminal charge, in cents. */
+    private const CENTS_MAX = 99_999_999;
 
     /** The only hosts this SDK will talk to over plain http. */
     private const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
@@ -249,6 +257,278 @@ final class DivPayClient
         return $this->call('POST', '/payments/' . rawurlencode($paymentId) . '/refund', $body);
     }
 
+    // --- card terminals ----------------------------------------------------
+    //
+    // Amounts on these calls are whole numbers of CENTS (2300 is $23.00), unlike
+    // the payment-link calls above, which take major units (23.00).
+
+    /**
+     * Pairs a card terminal to one of your tills. `code` is the 6 digits the
+     * terminal shows after "Request code" in DivPay Connect; `till_ref` is your
+     * own name for the till. The terminal then shows "Waiting for payment".
+     *
+     * Keep the `id` that comes back: it is the `terminal_id` of every charge.
+     *
+     * @param array{code: string, till_ref: string, android_package?: ?string} $params
+     *
+     * @return array<string, mixed> The terminal: id, till_ref, online, ...
+     *
+     * @throws DivPayError
+     */
+    public function pairTerminal(array $params): array
+    {
+        $code = $params['code'] ?? null;
+        if (!\is_string($code) || preg_match('/^\d{6}$/', trim($code)) !== 1) {
+            throw new DivPayError(0, 'code must be the 6 digits the terminal shows, as a string.', 'invalid_request');
+        }
+        $till = $params['till_ref'] ?? null;
+        if (!\is_string($till) || trim($till) === '') {
+            throw new DivPayError(0, 'till_ref is required: your own name for the till.', 'invalid_request');
+        }
+
+        $body = ['code' => trim($code), 'till_ref' => $till];
+        if (\array_key_exists('android_package', $params)) {
+            $body['android_package'] = $params['android_package'];
+        }
+
+        return $this->call('POST', '/terminals/pair', $body);
+    }
+
+    /**
+     * Your paired terminals, and whether each one is online right now.
+     *
+     * @return array<string, mixed> ['object' => 'list', 'data' => [...]]
+     *
+     * @throws DivPayError
+     */
+    public function listTerminals(): array
+    {
+        return $this->call('GET', '/terminals');
+    }
+
+    /**
+     * Names the Android app on the terminal that may start charges there, or
+     * null to switch that off. Only for a point of sale that runs on the
+     * terminal itself; a web or desktop point of sale never needs it.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function updateTerminal(string $terminalId, ?string $androidPackage): array
+    {
+        self::requireText($terminalId, 'terminalId');
+
+        return $this->call('PATCH', '/terminals/' . rawurlencode($terminalId), [
+            'android_package' => $androidPackage,
+        ]);
+    }
+
+    /**
+     * Unpairs a terminal. It goes back to its pairing screen.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function unpairTerminal(string $terminalId): array
+    {
+        self::requireText($terminalId, 'terminalId');
+
+        return $this->call('DELETE', '/terminals/' . rawurlencode($terminalId));
+    }
+
+    /**
+     * The QR code a brand-new terminal scans at first start to register under
+     * this merchant and install DivPay Connect. Show `png_data_url` in your
+     * set-up screen. It carries no secret.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function getTerminalRegistrationQr(): array
+    {
+        return $this->call('GET', '/terminals/registration-qr');
+    }
+
+    /**
+     * Sends a charge to a terminal. The terminal shows the amount within a few
+     * seconds and takes the card. The answer comes back at once with status
+     * `pending`: the result arrives by webhook (terminal_payment.succeeded,
+     * .declined, .cancelled, .expired), or ask with getTerminalPayment() or
+     * waitForTerminalPayment().
+     *
+     * Required keys: terminal_id, amount (cents, an int), reference (your order
+     * id) and idempotency_key (yours to choose, for example "order-1042-card-1":
+     * a retry with the same key answers with the same charge).
+     *
+     * Optional: currency (USD when left out), description, tip, allow_duplicate,
+     * receipt ('device' or 'partner'), expires_in (30 to 300 seconds), metadata.
+     *
+     * The tip is one of three things: leave `tip` out for no tip, send
+     * ['amount' => 300] when your own screen already took it, or send
+     * ['prompt' => true] for the terminal to ask the customer. Never both.
+     *
+     * @param array<string, mixed> $params
+     *
+     * @return array<string, mixed> The charge: id, status, ...
+     *
+     * @throws DivPayError
+     */
+    public function createTerminalPayment(array $params): array
+    {
+        $key = self::requireIdempotencyKey($params['idempotency_key'] ?? null, 'createTerminalPayment');
+        foreach (['terminal_id', 'reference'] as $name) {
+            $value = $params[$name] ?? null;
+            if (!\is_string($value) || trim($value) === '') {
+                throw new DivPayError(0, $name . ' is required and must be a non-empty string.', 'invalid_request');
+            }
+        }
+        self::requireCents($params['amount'] ?? null, 'amount');
+
+        if (\array_key_exists('tip', $params)) {
+            $tip = $params['tip'];
+            if (!\is_array($tip)) {
+                throw new DivPayError(0, "tip must be ['amount' => cents] or ['prompt' => true].", 'invalid_request');
+            }
+            if (\array_key_exists('amount', $tip) && ($tip['prompt'] ?? false) === true) {
+                throw new DivPayError(
+                    0,
+                    'Send tip amount or tip prompt, not both: the tip is taken on your screen or on the terminal.',
+                    'invalid_request',
+                );
+            }
+            if (\array_key_exists('amount', $tip)) {
+                self::requireCents($tip['amount'], 'tip amount', true);
+            }
+        }
+
+        $body = $params;
+        unset($body['idempotency_key']);
+        $body += ['currency' => 'USD'];
+
+        return $this->call('POST', '/terminal-payments', $body, ['Idempotency-Key' => $key]);
+    }
+
+    /**
+     * Reads a terminal charge: its status, and the card and totals once paid.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function getTerminalPayment(string $id): array
+    {
+        self::requireText($id, 'id');
+
+        return $this->call('GET', '/terminal-payments/' . rawurlencode($id));
+    }
+
+    /**
+     * Asks for a terminal charge until it has ended (succeeded, declined,
+     * cancelled or expired) and returns it. For a server that has no webhook
+     * yet. Throws wait_timeout if it has not ended in time; the charge itself
+     * is untouched, so read it again or cancel it.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function waitForTerminalPayment(string $id, float $timeoutSeconds = 180.0, float $intervalSeconds = 1.5): array
+    {
+        self::requireText($id, 'id');
+        if ($timeoutSeconds <= 0 || $intervalSeconds < 0.25) {
+            throw new DivPayError(0, 'timeoutSeconds must be positive and intervalSeconds at least 0.25.', 'invalid_request');
+        }
+
+        $until = microtime(true) + $timeoutSeconds;
+        while (true) {
+            $payment = $this->getTerminalPayment($id);
+            if (\in_array($payment['status'] ?? null, self::TERMINAL_PAYMENT_ENDED, true)) {
+                return $payment;
+            }
+            if (microtime(true) + $intervalSeconds > $until) {
+                throw new DivPayError(
+                    0,
+                    'Terminal payment ' . $id . ' had not ended after ' . $timeoutSeconds . ' seconds.',
+                    'wait_timeout',
+                    null,
+                    $payment,
+                );
+            }
+            usleep((int) round($intervalSeconds * 1_000_000));
+        }
+    }
+
+    /**
+     * Cancels a charge the card has not been presented for yet. Once the card
+     * is being read DivPay answers 409 not_cancellable: wait for the result.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws DivPayError
+     */
+    public function cancelTerminalPayment(string $id): array
+    {
+        self::requireText($id, 'id');
+
+        return $this->call('POST', '/terminal-payments/' . rawurlencode($id) . '/cancel', []);
+    }
+
+    /**
+     * Returns money on a paid terminal charge. Leave `amount` out for all that
+     * is left; send cents (an int) for a part. idempotency_key is required, so
+     * a retry cannot refund twice.
+     *
+     * `refund_type` chooses the part: 'full' (everything left), 'order_only'
+     * (the tip stays with the staff), 'tip_only' (the order stays paid) or
+     * 'custom' (`amount` in all, of which `tip_amount` cents is tip). A part
+     * the charge cannot give is refused by DivPay with 422 (tip_over_refund,
+     * order_over_refund, ...), and $error->body says what is left:
+     * remaining_order and remaining_tip.
+     *
+     * @param array{amount?: int, refund_type?: string, tip_amount?: int, idempotency_key: string} $options
+     *
+     * @return array<string, mixed> The charge, with amount_refunded and refunds
+     *
+     * @throws DivPayError
+     */
+    public function refundTerminalPayment(string $id, array $options): array
+    {
+        self::requireText($id, 'id');
+        $key = self::requireIdempotencyKey($options['idempotency_key'] ?? null, 'refundTerminalPayment');
+
+        $body = [];
+        // As with refund(): the key being there means "this much", so it must be real.
+        if (\array_key_exists('amount', $options)) {
+            $body['amount'] = self::requireCents($options['amount'], 'amount');
+        }
+        if (isset($options['refund_type'])) {
+            if (!\in_array($options['refund_type'], self::TERMINAL_REFUND_TYPES, true)) {
+                throw new DivPayError(0, 'refund_type must be full, order_only, tip_only or custom.', 'invalid_request');
+            }
+            $body['refund_type'] = $options['refund_type'];
+        }
+        if (\array_key_exists('tip_amount', $options)) {
+            $body['tip_amount'] = self::requireCents($options['tip_amount'], 'tip_amount', true);
+        }
+        if (($body['refund_type'] ?? null) === 'custom' && !isset($body['amount'])) {
+            throw new DivPayError(
+                0,
+                'A custom refund needs an amount; tip_amount says how much of it is tip.',
+                'invalid_request',
+            );
+        }
+
+        return $this->call(
+            'POST',
+            '/terminal-payments/' . rawurlencode($id) . '/refund',
+            $body,
+            ['Idempotency-Key' => $key],
+        );
+    }
+
     /**
      * Webhooks::verify() as a method, for code that already holds a client.
      *
@@ -345,31 +625,36 @@ final class DivPayClient
 
     /**
      * @param array<string, mixed>|null $body
+     * @param array<string, string>     $headers Added to the usual ones
      *
      * @return array<string, mixed>
      *
      * @throws DivPayError
      */
-    private function call(string $method, string $path, ?array $body = null): array
+    private function call(string $method, string $path, ?array $body = null, array $headers = []): array
     {
-        $first = $this->send($method, $path, $body, $this->token());
+        $first = $this->send($method, $path, $body, $this->token(), $headers);
         if ($first->status !== 401) {
             return $this->read($first);
         }
 
         // The token was refused: ask for one more and try the call again, once.
-        $second = $this->send($method, $path, $body, $this->token(true));
+        $second = $this->send($method, $path, $body, $this->token(true), $headers);
 
         return $this->read($second);
     }
 
-    /** @param array<string, mixed>|null $body */
+    /**
+     * @param array<string, mixed>|null $body
+     * @param array<string, string>     $headers
+     */
     private function send(
         string $method,
         string $path,
         ?array $body,
         #[\SensitiveParameter]
         string $accessToken,
+        array $headers = [],
     ): HttpResponse {
         return $this->transport->request(new HttpRequest(
             method: $method,
@@ -380,7 +665,7 @@ final class DivPayClient
                 'Content-Type' => 'application/json',
                 'Accept' => 'application/json',
                 'User-Agent' => self::USER_AGENT,
-            ],
+            ] + $headers,
             body: $body === null ? null : self::encode($body),
             timeout: $this->timeout,
         ));
@@ -625,6 +910,45 @@ final class DivPayClient
                 $name . ' must not contain a carriage return or a line feed: it would end the '
                 . 'header line and let the rest be read as headers of its own.',
                 'invalid_options',
+            );
+        }
+
+        return $value;
+    }
+
+    /** @throws DivPayError */
+    private static function requireIdempotencyKey(mixed $key, string $method): string
+    {
+        if (!\is_string($key) || trim($key) === '') {
+            throw new DivPayError(
+                0,
+                $method . ' needs an idempotency_key of your own, derived from the order (for example '
+                . '"order-1042-card-1"). It is what makes a retry safe, so this SDK will not generate one.',
+                'missing_idempotency_key',
+            );
+        }
+        // It travels as a header: a CR or LF would end the header line.
+        self::requireNoNewlines($key, 'idempotency_key');
+
+        return $key;
+    }
+
+    /**
+     * Checks an amount in cents: an int from 1 (or 0 where a zero is meaningful)
+     * to the largest charge. 23.5 here is almost always dollars sent by mistake,
+     * so a float is refused before any request, as is a numeric string.
+     *
+     * @throws DivPayError
+     */
+    private static function requireCents(mixed $value, string $name, bool $allowZero = false): int
+    {
+        $least = $allowZero ? 0 : 1;
+        if (!\is_int($value) || $value < $least || $value > self::CENTS_MAX) {
+            throw new DivPayError(
+                0,
+                $name . ' must be a whole number of cents as an int (2300 for 23.00), from ' . $least
+                . ' to ' . self::CENTS_MAX . '. Got ' . self::describeAmount($value) . '.',
+                'invalid_amount',
             );
         }
 

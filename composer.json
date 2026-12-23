@@ -1,6 +1,6 @@
 {
     "name": "divpay/divpay-php",
-    "description": "DivPay checkout for PHP servers: payment links, refunds, events and webhook verification.",
+    "description": "DivPay for PHP servers: payment links, card terminals, refunds, events and webhook verification.",
     "type": "library",
     "keywords": [
         "divpay",

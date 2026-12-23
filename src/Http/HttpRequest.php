@@ -10,9 +10,9 @@ use DivPay\DivPayError;
 final class HttpRequest
 {
     /**
-     * @param 'GET'|'POST'            $method
+     * @param 'GET'|'POST'|'PATCH'|'DELETE' $method
      * @param array<string, string>   $headers
-     * @param string|null             $body    JSON text, or null for a GET
+     * @param string|null             $body    JSON text, or null when the call has no body
      * @param float                   $timeout Seconds
      *
      * @throws DivPayError when a header name or value holds a CR or an LF

@@ -131,7 +131,7 @@ The client exchanges the API key at `POST /auth/token`, holds the token in
 memory, asks for a new one about 60 s before `expires_in` runs out, and on a 401
 asks for one more and retries the call once. Every call carries
 `Authorization: Bearer …`, `merchant-id`, `Content-Type: application/json` and
-`User-Agent: divpay-php/0.2.0`.
+`User-Agent: divpay-php/0.3.0`.
 
 **`baseUrl` must be https.** The API key travels in the body of the token call,
 so one `http://` typo would put it on the wire in clear text; the constructor
@@ -195,6 +195,85 @@ $divpay->refund($paymentId, ['amount' => $total - $paid, 'idempotency_key' => $k
 //                                       ^ a null or NAN here throws instead of refunding it all
 ```
 
+### Card terminals
+
+For a point of sale that takes cards in person: your server sends the amount to
+a DivPay terminal on the counter and gets the result back. The full guide, with
+a web point of sale end to end, is at
+[div-pay.com/developers/terminals](https://div-pay.com/developers/terminals/).
+
+**Amounts on these calls are whole numbers of cents, as an `int`** (`2300` is
+$23.00), unlike the payment-link calls above. A float or a numeric string
+throws `invalid_amount` and nothing is sent.
+
+```php
+// Once per terminal: the 6 digits it shows after "Request code".
+$terminal = $divpay->pairTerminal(['code' => '515623', 'till_ref' => 'Front till']);
+
+// Each sale.
+$charge = $divpay->createTerminalPayment([
+    'terminal_id'     => $terminal['id'],
+    'amount'          => 2000,                 // the order without tip, in cents
+    'reference'       => 'ORDER-1042',
+    'idempotency_key' => 'order-1042-card-1',  // yours; the same on a retry
+    'tip'             => ['prompt' => true],   // see below
+]);
+
+// The result: by webhook (terminal_payment.succeeded, .declined, .cancelled,
+// .expired), or wait for it here.
+$done = $divpay->waitForTerminalPayment($charge['id']);
+if ($done['status'] === 'succeeded') {
+    // $done['amount'], $done['amount_tip'], $done['amount_total'], $done['card']['last4']
+}
+```
+
+The tip is taken in one of three ways, per charge:
+
+| You want | Send |
+|---|---|
+| No tip | leave `tip` out |
+| Your own screen took the tip | `'tip' => ['amount' => 300]` (cents; `0` is allowed) |
+| The terminal asks the customer | `'tip' => ['prompt' => true]` |
+
+Never both: the SDK throws `invalid_request` before sending.
+
+| Method | Call |
+|---|---|
+| `pairTerminal(array $params): array` | `POST /terminals/pair` with `code`, `till_ref` |
+| `listTerminals(): array` | `GET /terminals`; each has `online` |
+| `updateTerminal(string $id, ?string $androidPackage): array` | `PATCH /terminals/{id}`; only for an Android app on the terminal |
+| `unpairTerminal(string $id): array` | `DELETE /terminals/{id}` |
+| `getTerminalRegistrationQr(): array` | `GET /terminals/registration-qr`, for a brand-new terminal |
+| `createTerminalPayment(array $params): array` | `POST /terminal-payments`; `idempotency_key` travels as the `Idempotency-Key` header; `currency` defaults to `USD` |
+| `getTerminalPayment(string $id): array` | `GET /terminal-payments/{id}` |
+| `waitForTerminalPayment(string $id, float $timeoutSeconds = 180.0, float $intervalSeconds = 1.5): array` | Polls until `succeeded`, `declined`, `cancelled` or `expired`; throws `wait_timeout` and leaves the charge alone |
+| `cancelTerminalPayment(string $id): array` | `POST /terminal-payments/{id}/cancel`; 409 `not_cancellable` once the card is being read |
+| `refundTerminalPayment(string $id, array $options): array` | `POST /terminal-payments/{id}/refund`; leave `amount` out for all that is left; `refund_type` for the order only or the tip only |
+
+**Refund the order only, or the tip only.** `refund_type` chooses the part:
+
+```php
+$divpay->refundTerminalPayment($id, ['refund_type' => 'tip_only', 'amount' => 100, 'idempotency_key' => 'r-1']);
+$divpay->refundTerminalPayment($id, ['refund_type' => 'order_only', 'idempotency_key' => 'r-2']); // all of the order
+$divpay->refundTerminalPayment($id, ['refund_type' => 'custom', 'amount' => 700, 'tip_amount' => 200, 'idempotency_key' => 'r-3']);
+```
+
+`full` returns everything left; `custom` takes `amount` in all, `tip_amount` of
+it from the tip. With no `refund_type` the amount is split between order and tip
+in proportion. The charge that comes back says where it stands:
+`amount_refunded`, `amount_tip_refunded` and `remaining` (`order`, `tip`). A part
+the charge cannot give is a `DivPayError` with status 422 and `apiCode`
+`tip_over_refund`, `order_over_refund`, `invalid_tip_split`, `nothing_to_refund`
+or `refund_amount_mismatch`; its `body` carries `remaining_order` and
+`remaining_tip`.
+
+Refusals from DivPay keep their code in `$error->apiCode`: `terminal_offline`,
+`terminal_busy`, `idempotency_conflict`, `currency_mismatch` and the rest. A
+decline is not an error: it is a charge whose `status` is `declined`, with
+`decline_reason` and, for the same card paying the same amount twice,
+`decline_code` `duplicate_charge` (send again with `allow_duplicate` true and a
+new key once your cashier confirms).
+
 ### `deactivateCheckout(string $id): array`
 
 `POST /payment-links/{id}/deactivate`. The link can no longer be paid. The way
@@ -250,6 +329,11 @@ The tests never open a socket: they drive the client through a fake
 
 ## Changes
 
+- **0.3.0**: card terminals: `pairTerminal`, `listTerminals`, `updateTerminal`,
+  `unpairTerminal`, `getTerminalRegistrationQr`, `createTerminalPayment`,
+  `getTerminalPayment`, `waitForTerminalPayment`, `cancelTerminalPayment`,
+  `refundTerminalPayment`. A transport of your own now also sees `PATCH`
+  (with a body) and `DELETE`.
 - **0.2.0**: webhooks are checked with the `DivPay-Signature` header and
   return the event as `['id', 'type', 'data' => ['object' => …]]`; repeats
   are recognised by the event `id`. New: `deactivateCheckout`, `getPayment`,
